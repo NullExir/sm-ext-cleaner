@@ -1,0 +1,76 @@
+# vim: set sts=2 ts=8 sw=2 tw=99 et ft=python:
+#
+# Builds the RE2 submodule in re2/ (pinned to 2023-03-01, the last release that
+# does not depend on Abseil) as an isolated static library, the same way SourceMod
+# builds SafetyHook. It gets its own compiler flags so that the extension's
+# -Werror / SDK defines / -fno-threadsafe-statics do not apply to third-party
+# code. The extension links the resulting libre2.a (see AddRE2 in AMBuildScript).
+import os
+
+libre2 = builder.StaticLibraryProject('re2')
+
+re2_root = os.path.join(builder.currentSourcePath, 're2')
+re2_dir = os.path.join(re2_root, 're2')
+util_dir = os.path.join(re2_root, 'util')
+
+libre2.sources = [os.path.join(re2_dir, f) for f in [
+  'bitmap256.cc',
+  'bitstate.cc',
+  'compile.cc',
+  'dfa.cc',
+  'filtered_re2.cc',
+  'mimics_pcre.cc',
+  'nfa.cc',
+  'onepass.cc',
+  'parse.cc',
+  'perl_groups.cc',
+  'prefilter.cc',
+  'prefilter_tree.cc',
+  'prog.cc',
+  're2.cc',
+  'regexp.cc',
+  'set.cc',
+  'simplify.cc',
+  'stringpiece.cc',
+  'tostring.cc',
+  'unicode_casefold.cc',
+  'unicode_groups.cc',
+]]
+
+libre2.sources += [os.path.join(util_dir, f) for f in [
+  'rune.cc',
+  'strutil.cc',
+]]
+
+for compiler in Re2.all_targets:
+  binary = libre2.Configure(compiler, libre2.name, 'Release - {0}'.format(compiler.target.arch))
+  compiler = binary.compiler
+
+  # Third-party code: start from a clean slate (like the SafetyHook build).
+  compiler.cxxflags = []
+  compiler.cflags = []
+  compiler.defines = []
+  compiler.includes = []
+  compiler.cxxincludes = []
+
+  if compiler.target.platform == 'linux':
+    compiler.cflags += [
+      '-O2',
+      '-w',        # third-party code, do not fail the build on warnings
+      '-fPIC',     # linked into a shared object
+      '-fno-strict-aliasing',
+    ]
+    compiler.cxxflags += [
+      '-std=c++17',
+      '-fthreadsafe-statics',  # RE2 relies on thread-safe function-local statics
+    ]
+    compiler.defines += ['NDEBUG']
+  elif compiler.target.platform == 'windows':
+    compiler.cflags += ['/O2', '/MT', '/w']
+    compiler.cxxflags += ['/EHsc', '/std:c++17']
+    compiler.defines += ['NDEBUG', 'NOMINMAX', 'WIN32_LEAN_AND_MEAN']
+
+  compiler.includes += [re2_root]
+
+# Send back the binaries
+Re2.libre2 = builder.Add(libre2)
