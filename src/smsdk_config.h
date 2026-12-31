@@ -39,8 +39,8 @@
 
 /* Basic information exposed publicly */
 #define SMEXT_CONF_NAME             "Console Cleaner"
-#define SMEXT_CONF_DESCRIPTION      "Console warning suppressor"
-#define SMEXT_CONF_VERSION          "1.5.0"
+#define SMEXT_CONF_DESCRIPTION      "Console log suppressor (RE2 regex filter)"
+#define SMEXT_CONF_VERSION          "2.0.0"
 #define SMEXT_CONF_AUTHOR           "Accelerator, Zephyrus"
 #define SMEXT_CONF_URL              "https://github.com/accelerator74/Cleaner"
 #define SMEXT_CONF_LOGTAG           "Cleaner"

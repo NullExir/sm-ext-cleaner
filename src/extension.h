@@ -43,12 +43,7 @@
 
 
 // for string manipulation
-#include <algorithm>
 #include <cstring>
-#include <iostream>
-#include <cctype>
-#include <unordered_set>
-#include <fstream>
 
 
 //HalfLife2.h

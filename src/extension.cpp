@@ -1,5 +1,9 @@
 #include "extension.h"
 #include "sigs.h"
+#include "regex_filter.h"
+
+#include <cstdarg>
+#include <cstdio>
 
 using namespace std;
 
@@ -10,79 +14,115 @@ SMEXT_LINK(&g_Cleaner);
 
 CDetour *g_pDetour = 0;
 
-unordered_set<string> szStrings;
+// Regex patterns from configs/cleaner.cfg. A console line is dropped when it
+// FULLY matches one of them (RE2::FullMatch, '.' also matches '\n'), so write
+// patterns like ".*some text.*".
+static cleaner::RegexFilter g_Filter;
+
+// Set while the extension prints its own output (config reload, "sm cleaner
+// list", ...) so a bad/greedy pattern can never swallow our own diagnostics.
+static thread_local bool g_bBypass = false;
+
+struct BypassScope
+{
+	bool prev;
+	BypassScope() : prev(g_bBypass) { g_bBypass = true; }
+	~BypassScope() { g_bBypass = prev; }
+};
+
+static void Say(const char *fmt, ...)
+{
+	char buffer[1024];
+
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buffer, sizeof(buffer), fmt, ap);
+	va_end(ap);
+
+	BypassScope bypass;
+	rootconsole->ConsolePrint("%s", buffer);
+}
 
 #if defined(SIG_LINUX) || defined(SIG_WINDOWS)
 DETOUR_DECL_MEMBER4(Detour_LogDirect, LoggingResponse_t, LoggingChannelID_t, channelID, LoggingSeverity_t, severity, Color, color, const tchar *, pMessage)
 {
-	for (const auto& str : szStrings) {
-		const char* str_cstr = str.c_str();
-		if (strstr(pMessage, str_cstr) != nullptr) {
-			return LR_CONTINUE;
-		}
-	}
+	if (!g_bBypass && g_Filter.Matches(pMessage))
+		return LR_CONTINUE;
 
 	return DETOUR_MEMBER_CALL(Detour_LogDirect)(channelID, severity, color, pMessage);
 }
 #else
 DETOUR_DECL_STATIC2(Detour_DefSpew, SpewRetval_t, SpewType_t, channel, char *, text)
 {
-	for (const auto& str : szStrings) {
-		const char* str_cstr = str.c_str();
-		if (strstr(text, str_cstr) != nullptr) {
-			return SPEW_CONTINUE;
-		}
-	}
+	if (!g_bBypass && g_Filter.Matches(text))
+		return SPEW_CONTINUE;
 
 	return DETOUR_STATIC_CALL(Detour_DefSpew)(channel, text);
 }
 #endif
 
-// https://stackoverflow.com/questions/10178700/c-strip-non-ascii-characters-from-string
-static bool badChar(char& c)
+// (Re)reads configs/cleaner.cfg. On failure to open the file the previously
+// loaded patterns stay active.
+static bool LoadConfig()
 {
-	// everything below space excluding null term and del or above
-	return (c != 0 && (c < 32 || c > 126));
+	char szPath[256];
+	g_pSM->BuildPath(Path_SM, szPath, sizeof(szPath), "configs/cleaner.cfg");
+
+	const cleaner::LoadReport report = g_Filter.Load(szPath);
+
+	for (const auto &msg : report.messages)
+		Say("[CLEANER] %s", msg.c_str());
+
+	if (!report.opened)
+		return false;
+
+	Say("[CLEANER] %u pattern(s) active from cleaner.cfg (%u invalid, %u duplicate)",
+		(unsigned)report.loaded, (unsigned)report.failed, (unsigned)report.duplicates);
+
+	return true;
 }
 
-static void stripBadChars(string& str)
+class CleanerRootCommand : public IRootConsoleCommand
 {
-	// remove all chars matching our "badchar" func
-	str.erase(remove_if(str.begin(),str.end(), badChar), str.end());
-}
+public:
+	void OnRootConsoleCommand(const char *cmdname, const ICommandArgs *args) override
+	{
+		const char *sub = args->ArgC() > 2 ? args->Arg(2) : "";
+
+		if (strcmp(sub, "reload") == 0)
+		{
+			LoadConfig();
+			return;
+		}
+
+		if (strcmp(sub, "list") == 0)
+		{
+			const auto rules = g_Filter.Snapshot();
+			Say("[CLEANER] %u active pattern(s):", (unsigned)rules.size());
+			for (const auto &rule : rules)
+			{
+				Say("  L%-4u hits=%-8u %.200s%s", rule.line, rule.hits, rule.pattern.c_str(),
+					rule.pattern.size() > 200 ? "..." : "");
+			}
+			return;
+		}
+
+		Say("[CLEANER] Console Cleaner commands:");
+		rootconsole->DrawGenericOption("reload", "Reload configs/cleaner.cfg");
+		rootconsole->DrawGenericOption("list", "List active patterns with hit counts");
+	}
+};
+
+static CleanerRootCommand g_RootCommand;
+static bool g_bRootCommandAdded = false;
 
 bool Cleaner::SDK_OnLoad(char *error, size_t maxlength, bool late)
 {
 	CDetourManager::Init(g_pSM->GetScriptingEngine(), 0);
 
-	char szPath[256];
-	g_pSM->BuildPath(Path_SM, szPath, sizeof(szPath), "configs/cleaner.cfg");
-
-	rootconsole->ConsolePrint("[CLEANER] Reading strings to clean from 'cleaner.cfg'");
-	ifstream cleanerConfig(szPath);
-	string line;
-	int counter = 1;
-	while (getline(cleanerConfig, line))
-	{
-		// significantly more robust way of stripping evil chars from our string so we don't crash
-		// when we try to strip them. this includes newlines, control chars, non ascii unicde, etc.
-		stripBadChars(line);
-
-		// don't strip tiny (including 1 len or less) strings
-		if (line.length() >= 2)
-		{
-			szStrings.insert(line);
-		}
-		else
-		{
-			rootconsole->ConsolePrint("[CLEANER] Not stripping string on -> L%i with 1 or less length! Length: %i", counter, line.length());
-		}
-
-		counter++;
-	}
-
-	rootconsole->ConsolePrint("[CLEANER] %i strings added from cleaner.cfg", szStrings.size());
-	cleanerConfig.close();
+	Say("[CLEANER] Reading patterns to clean from 'cleaner.cfg'");
+	if (!LoadConfig())
+		Say("[CLEANER] No patterns loaded; the extension stays idle until the file exists and 'sm cleaner reload' is run");
 
 	// init our detours
 #if defined(SIG_LINUX) || defined(SIG_WINDOWS)
@@ -99,7 +139,7 @@ bool Cleaner::SDK_OnLoad(char *error, size_t maxlength, bool late)
 
 	if (!fn)
 	{
-		rootconsole->ConsolePrint("[CLEANER] Failed to find signature. Please contact the author.");
+		Say("[CLEANER] Failed to find signature. Please contact the author.");
 		return false;
 	}
 
@@ -116,20 +156,30 @@ bool Cleaner::SDK_OnLoad(char *error, size_t maxlength, bool late)
 
 	if (g_pDetour == NULL)
 	{
-		rootconsole->ConsolePrint("[CLEANER] Failed to initialize the detours. Please contact the author.");
+		Say("[CLEANER] Failed to initialize the detours. Please contact the author.");
 		return false;
 	}
 
 	g_pDetour->EnableDetour();
+
+	g_bRootCommandAdded = rootconsole->AddRootConsoleCommand3("cleaner", "Console Cleaner commands", &g_RootCommand);
 
 	return true;
 }
 
 void Cleaner::SDK_OnUnload()
 {
+	if (g_bRootCommandAdded)
+	{
+		rootconsole->RemoveRootConsoleCommand("cleaner", &g_RootCommand);
+		g_bRootCommandAdded = false;
+	}
+
 	if(g_pDetour)
 	{
 		g_pDetour->Destroy();
 		g_pDetour = NULL;
 	}
+
+	g_Filter.Clear();
 }

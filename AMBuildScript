@@ -1,5 +1,5 @@
 # vim: set sts=2 ts=8 sw=2 tw=99 et ft=python:
-import os, sys, shutil
+import os, sys
 
 def ResolveEnvPath(env, folder):
   if env in os.environ:
@@ -61,7 +61,7 @@ class ExtensionConfig(object):
     self.sm_root = None
     self.all_targets = []
     self.target_archs = set()
-    self.libsafetyhook = {}
+    self.libre2 = {}
 
     if builder.options.targets:
       target_archs = builder.options.targets.split(',')
@@ -342,35 +342,10 @@ class ExtensionConfig(object):
     self.AddCxxCompat(binary)
     return binary
 
-  def ProgramBuilder(self, compiler, name):
-    binary = compiler.Program(name)
-    if '-static-libgcc' in binary.compiler.linkflags:
-      binary.compiler.linkflags.remove('-static-libgcc')
-    if '-lgcc_eh' in binary.compiler.linkflags:
-      binary.compiler.linkflags.remove('-lgcc_eh')
-    if binary.compiler.like('gcc'):
-      binary.compiler.linkflags += ['-lstdc++', '-lpthread']
-    if binary.compiler.like('msvc'):
-      binary.compiler.linkflags += ['/SUBSYSTEM:CONSOLE']
-    return binary
-    
-  def StaticLibraryBuilder(self, compiler, name):
-    return compiler.StaticLibrary(name)
-
   def Library(self, context, compiler, name):
     compiler = compiler.clone()
     SetArchFlags(compiler)
     return self.LibraryBuilder(compiler, name)
-
-  def Program(self, context, compiler, name):
-    compiler = compiler.clone()
-    SetArchFlags(compiler)
-    return self.ProgramBuilder(compiler, name)
-    
-  def StaticLibrary(self, context, compiler, name):
-    compiler = compiler.clone()
-    SetArchFlags(compiler)
-    return self.StaticLibraryBuilder(compiler, name)
 
   def ConfigureForExtension(self, context, compiler):
     compiler.cxxincludes += [
@@ -415,35 +390,44 @@ class ExtensionConfig(object):
 
     return binary
 
-  def AddCDetour(self, binary):
-    sm_public_path = os.path.join(self.sm_root, 'public')
-    
-    if os.path.exists(os.path.join(sm_public_path, 'safetyhook')):
-      binary.sources += [ os.path.join(sm_public_path, 'CDetour', 'detours.cpp') ]
-      binary.compiler.cxxincludes += [ os.path.join(builder.sourcePath, 'safetyhook', 'include') ]
+  def AddRE2(self, binary):
+    # RE2 (git submodule in third_party/re2), built as a static lib by third_party/AMBuilder.
+    binary.compiler.cxxincludes += [ os.path.join(builder.sourcePath, 'third_party', 're2') ]
 
-      for task in self.libsafetyhook:
-        if task.target.arch == binary.compiler.target.arch:
-          binary.compiler.linkflags += [task.binary]
-          return
-      raise Exception('No suitable build of safetyhook was found.')
-    else:
-      binary.sources += [
-        os.path.join(sm_public_path, 'CDetour', 'detours.cpp'),
-        os.path.join(sm_public_path, 'asm', 'asm.c'),
-      ]
-      # sm1.10+
-      libudis_folder = os.path.join(sm_public_path, 'libudis86')
-      if os.path.isdir(libudis_folder):
-        binary.compiler.defines += ['HAVE_STRING_H']
-        binary.sources += [
-          os.path.join(libudis_folder, 'decode.c'),
-          os.path.join(libudis_folder, 'itab.c'),
-          os.path.join(libudis_folder, 'syn-att.c'),
-          os.path.join(libudis_folder, 'syn-intel.c'),
-          os.path.join(libudis_folder, 'syn.c'),
-          os.path.join(libudis_folder, 'udis86.c'),
-        ]
+    for task in self.libre2:
+      if task.target.arch == binary.compiler.target.arch:
+        binary.compiler.linkflags += [task.binary]
+        return
+    raise Exception('No suitable build of RE2 was found for arch ' + binary.compiler.target.arch)
+
+  def AddCDetour(self, binary):
+    # CDetour is backed by SafetyHook + Zydis, compiled straight from the SourceMod tree.
+    public_path = os.path.join(self.sm_root, 'public')
+    sh_path = os.path.join(public_path, 'safetyhook')
+    if not os.path.isdir(sh_path):
+      raise Exception('SafetyHook not found in SourceMod at ' + sh_path)
+
+    compiler = binary.compiler
+    binary.sources += [os.path.join(public_path, 'CDetour', 'detours.cpp')]
+    binary.sources += [os.path.join(sh_path, 'src', f) for f in [
+      'allocator.cpp',
+      'easy.cpp',
+      'inline_hook.cpp',
+      'mid_hook.cpp',
+      'utility.cpp',
+      'vmt_hook.cpp',
+      'os.windows.cpp' if compiler.target.platform == 'windows' else 'os.linux.cpp',
+    ]]
+    binary.sources += [os.path.join(sh_path, 'zydis', 'Zydis.c')]
+
+    compiler.cxxincludes += [
+      os.path.join(sh_path, 'include'),
+      os.path.join(sh_path, 'zydis'),
+    ]
+    compiler.includes += [os.path.join(sh_path, 'zydis')]
+    if not compiler.like('msvc'):
+      # detours.cpp ignores the nodiscard results of SafetyHook's enable()/disable()
+      compiler.cxxflags += ['-Wno-unused-result']
 
   def HL2Library(self, context, compiler, name, sdk):
     binary = self.Library(context, compiler, name)
@@ -464,10 +448,10 @@ class ExtensionConfig(object):
     self.ConfigureForExtension(context, binary.compiler)
     return binary
 
-class SafetyHookShim(object):
+class Re2Shim(object):
   def __init__(self):
     self.all_targets = {}
-    self.libsafetyhook = {}
+    self.libre2 = {}
 
 if getattr(builder, 'target', None) is not None:
     sys.stderr.write("Your output folder was configured for AMBuild 2.1.\n")
@@ -478,15 +462,14 @@ Extension = ExtensionConfig()
 Extension.detectSDKs()
 Extension.configure()
 
-if os.path.exists(os.path.join(Extension.sm_root, 'public', 'safetyhook')):
-    # we need to pull safetyhook in locally because ambuild does not take kindly to outside relpaths
-    safetyhook_dest = Normalize(builder.sourcePath + '/safetyhook/')
-    shutil.copytree(os.path.join(Extension.sm_root, 'public', 'safetyhook'), safetyhook_dest, dirs_exist_ok=True)
+# RE2 (no Abseil dependency at the pinned tag), built as an isolated static library.
+if not os.path.isfile(os.path.join(builder.sourcePath, 'third_party', 're2', 're2', 're2.h')):
+  raise Exception('RE2 submodule is missing, run: git submodule update --init')
 
-    SafetyHook = SafetyHookShim()
-    SafetyHook.all_targets = Extension.all_targets
-    builder.Build('safetyhook/AMBuilder', {'SafetyHook': SafetyHook })
-    Extension.libsafetyhook = SafetyHook.libsafetyhook
+Re2 = Re2Shim()
+Re2.all_targets = Extension.all_targets
+builder.Build('third_party/AMBuilder', {'Re2': Re2})
+Extension.libre2 = Re2.libre2
 
 # This will clone the list and each cxx object as we recurse, preventing child
 # scripts from messing up global state.
@@ -494,7 +477,7 @@ builder.targets = builder.CloneableList(Extension.all_targets)
 
 # Add additional buildscripts here
 BuildScripts = [
-    'AMBuilder',
+    'src/AMBuilder',
 ]
 
 if builder.backend == 'amb2':

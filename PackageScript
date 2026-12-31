@@ -39,7 +39,7 @@ for cxx_task in Extension.extensions:
   else:
     builder.AddCopy(cxx_task.binary, folder_map['addons/sourcemod/extensions'])
 
-CopyFiles('sourcemod/extensions', 'addons/sourcemod/extensions', ['cleaner.autoload'])
+CopyFiles('sourcemod/extensions', 'addons/sourcemod/extensions', ['cleaner-regex.autoload'])
 
 # Config file
 CopyFiles('sourcemod/configs', 'addons/sourcemod/configs', ['cleaner.cfg'])
